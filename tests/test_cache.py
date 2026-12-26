@@ -1,8 +1,13 @@
 """CPU unit test for kvbits.py: verifies drop-in Hugging Face model.generate() with KVBitsCache,
 folded encoder/decoder equivalence, band-sharded codecs, and Checkpoint save/load roundtrip."""
 
+import json
 import os
+import subprocess
+import sys
 import tempfile
+from pathlib import Path
+from unittest import TestCase
 
 import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
@@ -73,6 +78,140 @@ def test_hf_generate_dense_and_band() -> None:
     print("ok hf_generate batched B=2 matches B=1 exactly")
 
 
+def _make_serial_prefill_model() -> tuple[Qwen3ForCausalLM, kvb.Codec]:
+    kvb.register_attention()
+    torch.manual_seed(42)
+    cfg = Qwen3Config(
+        vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=8, max_position_embeddings=128,
+        attn_implementation="kvbits",
+    )
+    return Qwen3ForCausalLM(cfg).float().eval(), _make_dummy_codec(cfg, 256, 128, 64)
+
+
+@torch.no_grad()
+def _greedy_reference(
+    model: Qwen3ForCausalLM, codec: kvb.Codec, input_ids: torch.Tensor, output_tokens: int,
+) -> tuple[kvb.KVBitsCache, torch.Tensor]:
+    cache = kvb.KVBitsCache(
+        codec, max_len=input_ids.size(1) + output_tokens,
+        batch_size=input_ids.size(0), dtype=torch.float32,
+    )
+    tokens = []
+    for _ in range(output_tokens):
+        logits = model(input_ids=input_ids, past_key_values=cache, use_cache=True).logits
+        input_ids = logits[:, -1].argmax(dim=-1, keepdim=True)
+        tokens.append(input_ids)
+    return cache, torch.cat(tokens, dim=1)
+
+
+def test_serial_prefill_matches_batched_and_independent_decoding() -> None:
+    model, codec = _make_serial_prefill_model()
+    prompt_length = codec.sinks + codec.window + 7
+    output_tokens = codec.window + codec.block + 2
+    prompts = torch.randint(model.config.vocab_size, (2, prompt_length))
+    batch_cache, batch_tokens = _greedy_reference(model, codec, prompts, output_tokens)
+    independent_tokens = torch.cat([
+        _greedy_reference(model, codec, prompt, output_tokens)[1]
+        for prompt in prompts.split(1)
+    ])
+
+    forwards = []
+
+    def observe_forward(_module, args, kwargs):
+        input_ids = kwargs["input_ids"] if "input_ids" in kwargs else args[0]
+        cache = kwargs["past_key_values"]
+        forwards.append((tuple(input_ids.shape), cache.get_seq_length(), torch.is_grad_enabled()))
+
+    handle = model.register_forward_pre_hook(observe_forward, with_kwargs=True)
+    try:
+        cache, first = kvb.serial_prefill(
+            model, codec, prompts, output_tokens, attention_mask=torch.ones_like(prompts),
+        )
+        assert cache.get_seq_length() == prompt_length
+        assert first.shape == (2, 1)
+        assert torch.equal(first, batch_tokens[:, :1])
+        assert forwards == [((1, prompt_length), 0, False)] * len(prompts)
+        forwards.clear()
+
+        eos = first[0, 0].item()
+        model.config.eos_token_id = eos
+        model.generation_config.eos_token_id = eos
+        tokens = kvb.greedy_decode(model, cache, first, output_tokens)
+        assert forwards == [
+            ((2, 1), pos, False) for pos in range(prompt_length, prompt_length + output_tokens - 1)
+        ]
+    finally:
+        handle.remove()
+
+    assert torch.equal(tokens, batch_tokens)
+    assert torch.equal(tokens, independent_tokens)
+    assert cache.get_seq_length() == prompt_length + output_tokens - 1
+    torch.testing.assert_close(cache.kx, batch_cache.kx, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(cache.vx, batch_cache.vx, atol=1e-6, rtol=1e-5)
+    end = cache.get_seq_length() - codec.window
+    assert torch.equal(cache.Zp[:, codec.sinks:end], batch_cache.Zp[:, codec.sinks:end])
+
+
+def test_serial_prefill_single_output_token_and_validation() -> None:
+    model, codec = _make_serial_prefill_model()
+    prompt_length = codec.sinks + codec.window + 1
+    prompts = torch.randint(model.config.vocab_size, (2, prompt_length))
+    padded_mask = torch.ones_like(prompts)
+    padded_mask[-1, -1] = 0
+    raises = TestCase().assertRaises
+    with raises(ValueError):
+        kvb.serial_prefill(model, codec, prompts[:0], 1)
+    with raises(ValueError):
+        kvb.serial_prefill(model, codec, prompts[:, :1], 1)
+    with raises(ValueError):
+        kvb.serial_prefill(model, codec, prompts, 0)
+    with raises(ValueError):
+        kvb.serial_prefill(model, codec, prompts, 1, attention_mask=padded_mask)
+
+    cache, first = kvb.serial_prefill(model, codec, prompts, 1, dtype=torch.float32)
+    _, expected = _greedy_reference(model, codec, prompts, 1)
+    assert torch.equal(first, expected)
+    assert torch.equal(kvb.greedy_decode(model, cache, first, 1), expected)
+    with raises(ValueError):
+        kvb.greedy_decode(model, cache, first, 0)
+    with raises(ValueError):
+        kvb.greedy_decode(model, cache, first[:1], 1)
+    with raises(ValueError):
+        kvb.greedy_decode(model, cache, first, cache.max_len - prompt_length + 2)
+    assert cache.get_seq_length() == prompt_length
+
+
+def test_serial_benchmark_cli() -> None:
+    """Run the installed command's entry point against a local model and text corpus."""
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    model, codec = _make_serial_prefill_model()
+    vocab = {f"word{i}": i for i in range(model.config.vocab_size)}
+    tokenizer = Tokenizer(models.WordLevel(vocab))
+    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        model.save_pretrained(root)
+        PreTrainedTokenizerFast(tokenizer_object=tokenizer).save_pretrained(root)
+        codec.save(str(root / "codec.pt"))
+        (root / "text.txt").write_text(" ".join(vocab) + " " + " ".join(reversed(vocab)))
+        run = subprocess.run([
+            sys.executable, "-m", "kvbits.cli", "bench-serial", "--device", "cpu",
+            "--model", td, "--codec", str(root / "codec.pt"), "--text-file", str(root / "text.txt"),
+            "--batch-size", "2", "--ctx", "48", "--new-tokens", "18", "--verify-rows", "2",
+            "--output", str(root / "report.json"),
+        ], check=True, text=True, stdout=subprocess.PIPE)
+        stats = json.loads(run.stdout)
+        assert stats == json.loads((root / "report.json").read_text())
+    assert stats["matches_independent_decode"] == {"0": True, "1": True}
+    assert stats["decode_steps"] == 17 and stats["final_cache_length"] == 65
+    assert stats["decode"]["tok_s"] == 34 / stats["decode"]["seconds"]
+    total = stats["prefill"]["seconds"] + stats["decode"]["seconds"]
+    assert stats["output_tok_s_including_prefill"] == 36 / total
+
+
 def test_folded_encoder_exactness() -> None:
     """Verify folding L * w into E_f and -c @ E into e_bias equals unfolded (layer_target - c) @ E."""
     from kvbits import codes as cd
@@ -113,4 +252,7 @@ def test_folded_encoder_exactness() -> None:
 
 if __name__ == "__main__":
     test_hf_generate_dense_and_band()
+    test_serial_prefill_matches_batched_and_independent_decoding()
+    test_serial_prefill_single_output_token_and_validation()
+    test_serial_benchmark_cli()
     test_folded_encoder_exactness()

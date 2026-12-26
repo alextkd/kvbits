@@ -1,4 +1,4 @@
-"""Clean unified CLI for kvbits: fold, generate, train, eval-ruler, eval-longbench, bench-batch."""
+"""Command-line entry point for KVBits training, generation and benchmarks."""
 
 from __future__ import annotations
 
@@ -73,6 +73,8 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> None:
+    from kvbits.bench_serial import bench_serial
+
     p = argparse.ArgumentParser(prog="kvbits", description="Cross-layer int4 KV-cache compression CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -94,6 +96,18 @@ def main(argv: list[str] | None = None) -> None:
     pg.add_argument("--raw", action="store_true")
     pg.set_defaults(fn=cmd_generate)
 
+    ps = sub.add_parser("bench-serial", help="Prefill prompts one at a time, then decode the whole batch")
+    ps.add_argument("--model", default=os.environ.get("KVBITS_MODEL", "Qwen/Qwen3-4B"))
+    ps.add_argument("--codec", required=True, help="Folded codec for this model")
+    ps.add_argument("--batch-size", type=int, default=64)
+    ps.add_argument("--ctx", type=int, default=32_000, help="Unpadded tokens per prompt")
+    ps.add_argument("--new-tokens", type=int, default=64, help="Tokens per row, including the first token from prefill")
+    ps.add_argument("--text-file", help="UTF-8 corpus for prompt windows (default: WikiText-2 validation)")
+    ps.add_argument("--verify-rows", type=int, default=0, help="Compare N rows with independent generation after timing")
+    ps.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    ps.add_argument("--output", help="Also write the JSON report to this file")
+    ps.set_defaults(fn=bench_serial)
+
     for name, script in [
         ("train", "heal.py"),
         ("eval-ruler", "eval_suite.py"),
@@ -106,6 +120,8 @@ def main(argv: list[str] | None = None) -> None:
 
     args, rest = p.parse_known_args(argv)
     if hasattr(args, "fn"):
+        if rest:
+            p.error(f"unrecognized arguments: {' '.join(rest)}")
         sys.exit(args.fn(args))
     if args.cmd == "train":
         rest = ["train", *rest]

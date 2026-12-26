@@ -12,7 +12,7 @@ authors = [{name = "Lucian Bicsi"}]
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.5",
-    "triton>=3.0",
+    "triton>=3.0; sys_platform == 'linux'",
     "transformers>=4.48",
     "numpy>=1.26",
 ]

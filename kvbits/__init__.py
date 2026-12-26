@@ -6,7 +6,7 @@ from typing import Any
 
 __version__ = "0.1.0"
 
-_CACHE_EXPORTS = {"Codec", "KVBitsCache", "band_indices", "band_slices", "register_attention"}
+_CACHE_EXPORTS = {"Codec", "KVBitsCache", "band_indices", "band_slices", "register_attention", "serial_prefill", "greedy_decode"}
 _KERNEL_EXPORTS = {"Decoder", "Layer", "layers", "pack"}
 
 __all__ = sorted(_CACHE_EXPORTS | _KERNEL_EXPORTS | {"__version__"})

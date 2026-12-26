@@ -40,7 +40,9 @@ Long-context LLM inference is bottlenecked by the KV cache. On Qwen3-4B (36 laye
 | | SnapKV (500 tok, orthog.) | 2,048 B (64×) | 57.24 (96.89%) | — |
 | | **KVBits (2 KB/tok)** | **2,048 B (64×)** | **58.39 (98.83%)** | **85.0% (100% NIAH)** |
 
-### 32k Batched Serving Throughput (CUDA Graph, Incl. Encode, 24 GB L4)
+### 32k Batched Decode Throughput (CUDA Graph, Incl. Encode, 24 GB L4)
+
+The paper's `bench-batch` numbers below time a fixed decode position with synthetic cache contents and amortized encoding. See [Sequential prefill and batched decode](#sequential-prefill-and-batched-decode) to measure the full process with tokenized prompts.
 
 | Model | Exact `bf16` FlashDecoding | **KVBits (2 KB/tok)** | Speedup / Capacity |
 | :--- | :--- | :--- | :--- |
@@ -59,7 +61,7 @@ pip install -e .
 pip install -e ".[eval]"
 ```
 
-Requires Python ≥ 3.10, PyTorch ≥ 2.5, Triton ≥ 3.0, and Transformers ≥ 4.48.
+CUDA decoding requires Triton. The CPU reference path can run small correctness tests without Triton on macOS. The serial prefill tests use PyTorch 2.8 and Transformers 4.57.3.
 
 ---
 
@@ -101,6 +103,37 @@ out = model.generate(ids, max_new_tokens=128, do_sample=False, past_key_values=c
 print(tok.decode(out[0, ids.shape[1]:], skip_special_tokens=True))
 ```
 
+## Sequential prefill and batched decode
+
+Use the model and folded codec above with a batch of equal-length, unpadded token IDs. Each prompt must exceed the codec's exact window plus sink tokens (132 tokens for the released codecs). Each forward pass writes one row of the final cache. Only one prompt's encoding accumulator is live at a time.
+
+```python
+# input_ids and attention_mask have shape [batch, prompt_length].
+cache, first = kvbits.serial_prefill(
+    model, codec, input_ids.cuda(), output_tokens=64, attention_mask=attention_mask
+)
+generated = kvbits.greedy_decode(model, cache, first, output_tokens=64)
+print(tok.batch_decode(generated, skip_special_tokens=True))
+```
+
+The first token comes from each prompt's final logits. The fixed-length greedy loop then advances every row together for 63 more steps, including the normal 16-token cache flushes. It deliberately continues past EOS for benchmarking. Group prompts by length before calling it. The cache uses a shared position and does not support padded rows or dynamic request admission.
+
+### Measure 64 × 32,000 tokens on a single GPU
+
+Run from the directory containing the [Qwen codec](#pretrained-codecs-release-v010). The default corpus is WikiText-2 validation. The command selects evenly spaced, possibly overlapping text windows, with independent cache storage for every row. Use `--text-file corpus.txt` for your own UTF-8 corpus. A corpus of at least `batch_size × ctx` tokens gives non-overlapping windows.
+
+```bash
+pip install -e ".[eval]" "transformers==4.57.3"
+kvbits bench-serial --model Qwen/Qwen3-4B \
+  --codec kvbits_qwen3-4b_sector1536_r4096_folded.pt \
+  --batch-size 64 --ctx 32000 --new-tokens 64 \
+  --verify-rows 3 --output serial-64x32000.json
+```
+
+The JSON report separates total prefill time, aggregate and per-request decode rates, and output throughput including prefill. Each CUDA phase records allocated and peak allocated/reserved memory in decimal GB. Timings include eager execution and any first-use kernel compilation. They exclude loading, tokenization and writing the report. The output path is optional, and the command always prints JSON to stdout.
+
+After timing, `--verify-rows 3` runs the first, middle and last prompts independently and reports exact greedy token agreement for each. Use `--verify-rows 64` to check every row, or omit the option to skip verification. Batch-dependent floating-point rounding can affect greedy choices.
+
 ---
 
 ## Training, Folding & Reproducing Paper Results
@@ -130,7 +163,7 @@ KVBITS_MODEL=Qwen/Qwen3-4B kvbits eval-longbench --arm kvbits_snapkv --pair sect
 
 # 5. Evaluate 32k RULER & 32k batched serving throughput
 KVBITS_MODEL=Qwen/Qwen3-4B kvbits eval-ruler --pair sector1536_long --ctx 32000 --trials 10
-KVBITS_MODEL=Qwen/Qwen3-4B kvbits bench-batch --pair sector1536_long --ctx 32000 --batches 1,2,3,4,8,16,32,64
+KVBITS_MODEL=Qwen/Qwen3-4B kvbits bench-batch --pair sector1536_long --S 32000 --batches 1,2,3,4,8,16,32,64
 ```
 
 For `meta-llama/Llama-3.1-8B-Instruct`, use `--seq-len 2048 --repeat 512` (and `--max-prompt 24000` on LongBench to keep `bf16` prefill activations within 24 GB).
@@ -138,7 +171,7 @@ For `meta-llama/Llama-3.1-8B-Instruct`, use `--seq-len 2048 --repeat 512` (and `
 ### Tests
 
 ```bash
-python3 tests/test_cache.py           # Folded codec parity, batched B=2 cache, KVBits+SnapKV parity
+python3 tests/test_cache.py           # Folded codec, serial prefill and batched decode parity on CPU
 python3 tests/test_decode_kernel.py   # Triton kernel vs fp32 reference across open + cyclic wrapping layers
 ```
 

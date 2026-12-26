@@ -8,8 +8,15 @@ sinks tokens and the recent window stay exact bf16 and join by log-sum-exp. Code
 from dataclasses import dataclass
 
 import torch
-import triton
-import triton.language as tl
+
+try:
+    import triton
+except ModuleNotFoundError as exc:
+    if exc.name != "triton":
+        raise
+    triton = None
+else:
+    import triton.language as tl
 
 LOG2E = 1.4426950408889634
 SUB = 32  # sub-block size (tokens) for Pass-2 block selection and exact reductions
@@ -21,199 +28,200 @@ def pack(Z: torch.Tensor) -> torch.Tensor:
     return (idx[:, 0::2] | (idx[:, 1::2] << 4)).contiguous()
 
 
-@triton.jit
-def _nibbles(zp):
-    # why: a nibble v as the fp16 number 1024 + v (exponent of 1024, v in the mantissa), minus 1032: v - 8 exactly, no int-to-float conversion
-    c = tl.full((), 1032.0, tl.float16)
-    lo = ((zp & 15).to(tl.int16) | 0x6400).to(tl.float16, bitcast=True) - c
-    hi = ((zp >> 4).to(tl.int16) | 0x6400).to(tl.float16, bitcast=True) - c
-    return lo, hi
+if triton is not None:
+    @triton.jit
+    def _nibbles(zp):
+        # why: a nibble v as the fp16 number 1024 + v (exponent of 1024, v in the mantissa), minus 1032: v - 8 exactly, no int-to-float conversion
+        c = tl.full((), 1032.0, tl.float16)
+        lo = ((zp & 15).to(tl.int16) | 0x6400).to(tl.float16, bitcast=True) - c
+        hi = ((zp >> 4).to(tl.int16) | 0x6400).to(tl.float16, bitcast=True) - c
+        return lo, hi
 
 
-@triton.jit
-def _scores(Zp, QT, A, Bs, Cst, Inv, CosT, SinT, S_out, M_out, L_out, t_lo, n_tok, NP, NB_SUB, R2_STRIDE, ZP_B_STRIDE, G2, S2,
-            R2: tl.constexpr, H: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr, NF: tl.constexpr, STAGES: tl.constexpr):
-    # why: pass 1: scores (log2 units) of tokens t_lo + [pid BT, pid BT + BT) for all H query heads, plus per-32-token sub-block max and
-    # sum of exp2. Zp is loaded (BT, BK) contiguous along BK for coalesced 128-bit vector loads; QT holds 2 q~ transposed as [B, 2 R2, H].
-    # For global+band sharded codes (R2 < R2_STRIDE), k0 < G2 reads global bytes [0, G2) and k0 >= G2 reads local bytes [S2, S2 + R2 - G2).
-    pid = tl.program_id(0)
-    pb = tl.program_id(1)
-    Zp = Zp + pb.to(tl.int64) * ZP_B_STRIDE
-    QT = QT + pb.to(tl.int64) * (2 * R2) * H
-    A = A + pb * NF * H
-    Bs = Bs + pb * NF * H
-    Cst = Cst + pb * H
-    S_out = S_out + pb.to(tl.int64) * H * NP
-    M_out = M_out + pb.to(tl.int64) * NB_SUB * H
-    L_out = L_out + pb.to(tl.int64) * NB_SUB * H
-    i = pid * BT + tl.arange(0, BT)
-    valid = i < n_tok
-    t = t_lo + i
-    h = tl.arange(0, H)
-    j = tl.arange(0, BK)
-    acc = tl.zeros((BT, H), tl.float32)
-    for k0 in tl.range(0, R2, BK, num_stages=STAGES):
-        col_raw = tl.where(k0 < G2, k0, S2 + k0 - G2) + j
-        col = tl.where(col_raw < R2_STRIDE, col_raw, col_raw - (R2_STRIDE - G2))
-        zp = tl.load(Zp + t[:, None].to(tl.int64) * R2_STRIDE + col[None, :], mask=valid[:, None], other=0)
-        lo, hi = _nibbles(zp)
-        q_lo = tl.load(QT + (k0 + j)[:, None] * H + h[None, :])
-        q_hi = tl.load(QT + (R2 + k0 + j)[:, None] * H + h[None, :])
-        acc = tl.dot(lo, q_lo, acc)
-        acc = tl.dot(hi, q_hi, acc)
-    # why: q . R_p mu = sum_f A_f cos(p f) + B_f sin(p f), the keys' rotated mean; angle addition takes NF sines/cosines per block
-    f = tl.arange(0, NF)
-    base = (t_lo + pid * BT).to(tl.float32) * tl.load(Inv + f)
-    cb, sb = tl.cos(base)[:, None], tl.sin(base)[:, None]
-    a = tl.load(A + f[:, None] * H + h[None, :])
-    b = tl.load(Bs + f[:, None] * H + h[None, :])
-    oi = tl.arange(0, BT)
-    acc = tl.dot(tl.load(CosT + oi[:, None] * NF + f[None, :]), a * cb + b * sb, acc, input_precision="ieee")
-    acc = tl.dot(tl.load(SinT + oi[:, None] * NF + f[None, :]), b * cb - a * sb, acc, input_precision="ieee")
-    s = acc + tl.load(Cst + h)[None, :]
-    s = tl.where(valid[:, None], s, float("-inf"))
-    tl.store(S_out + h[:, None] * NP + i[None, :], tl.trans(s), mask=valid[None, :])
-    # why: emit per-32-token sub-block stats so Pass 2 gets fine block-skipping granularity while Pass 1 keeps BT=64 bandwidth
-    NSUB: tl.constexpr = BT // 32
-    s_sub = tl.reshape(s, (NSUB, 32, H))
-    m_sub = tl.max(s_sub, 1)  # [NSUB, H]
-    safe_m = tl.where(m_sub == float("-inf"), 0.0, m_sub)
-    l_sub = tl.sum(tl.exp2(s_sub - safe_m[:, None, :]), 1)  # [NSUB, H]
-    sb_idx = pid * NSUB + tl.arange(0, NSUB)
-    tl.store(M_out + sb_idx[:, None] * H + h[None, :], m_sub)
-    tl.store(L_out + sb_idx[:, None] * H + h[None, :], l_sub)
+    @triton.jit
+    def _scores(Zp, QT, A, Bs, Cst, Inv, CosT, SinT, S_out, M_out, L_out, t_lo, n_tok, NP, NB_SUB, R2_STRIDE, ZP_B_STRIDE, G2, S2,
+                R2: tl.constexpr, H: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr, NF: tl.constexpr, STAGES: tl.constexpr):
+        # why: pass 1: scores (log2 units) of tokens t_lo + [pid BT, pid BT + BT) for all H query heads, plus per-32-token sub-block max and
+        # sum of exp2. Zp is loaded (BT, BK) contiguous along BK for coalesced 128-bit vector loads; QT holds 2 q~ transposed as [B, 2 R2, H].
+        # For global+band sharded codes (R2 < R2_STRIDE), k0 < G2 reads global bytes [0, G2) and k0 >= G2 reads local bytes [S2, S2 + R2 - G2).
+        pid = tl.program_id(0)
+        pb = tl.program_id(1)
+        Zp = Zp + pb.to(tl.int64) * ZP_B_STRIDE
+        QT = QT + pb.to(tl.int64) * (2 * R2) * H
+        A = A + pb * NF * H
+        Bs = Bs + pb * NF * H
+        Cst = Cst + pb * H
+        S_out = S_out + pb.to(tl.int64) * H * NP
+        M_out = M_out + pb.to(tl.int64) * NB_SUB * H
+        L_out = L_out + pb.to(tl.int64) * NB_SUB * H
+        i = pid * BT + tl.arange(0, BT)
+        valid = i < n_tok
+        t = t_lo + i
+        h = tl.arange(0, H)
+        j = tl.arange(0, BK)
+        acc = tl.zeros((BT, H), tl.float32)
+        for k0 in tl.range(0, R2, BK, num_stages=STAGES):
+            col_raw = tl.where(k0 < G2, k0, S2 + k0 - G2) + j
+            col = tl.where(col_raw < R2_STRIDE, col_raw, col_raw - (R2_STRIDE - G2))
+            zp = tl.load(Zp + t[:, None].to(tl.int64) * R2_STRIDE + col[None, :], mask=valid[:, None], other=0)
+            lo, hi = _nibbles(zp)
+            q_lo = tl.load(QT + (k0 + j)[:, None] * H + h[None, :])
+            q_hi = tl.load(QT + (R2 + k0 + j)[:, None] * H + h[None, :])
+            acc = tl.dot(lo, q_lo, acc)
+            acc = tl.dot(hi, q_hi, acc)
+        # why: q . R_p mu = sum_f A_f cos(p f) + B_f sin(p f), the keys' rotated mean; angle addition takes NF sines/cosines per block
+        f = tl.arange(0, NF)
+        base = (t_lo + pid * BT).to(tl.float32) * tl.load(Inv + f)
+        cb, sb = tl.cos(base)[:, None], tl.sin(base)[:, None]
+        a = tl.load(A + f[:, None] * H + h[None, :])
+        b = tl.load(Bs + f[:, None] * H + h[None, :])
+        oi = tl.arange(0, BT)
+        acc = tl.dot(tl.load(CosT + oi[:, None] * NF + f[None, :]), a * cb + b * sb, acc, input_precision="ieee")
+        acc = tl.dot(tl.load(SinT + oi[:, None] * NF + f[None, :]), b * cb - a * sb, acc, input_precision="ieee")
+        s = acc + tl.load(Cst + h)[None, :]
+        s = tl.where(valid[:, None], s, float("-inf"))
+        tl.store(S_out + h[:, None] * NP + i[None, :], tl.trans(s), mask=valid[None, :])
+        # why: emit per-32-token sub-block stats so Pass 2 gets fine block-skipping granularity while Pass 1 keeps BT=64 bandwidth
+        NSUB: tl.constexpr = BT // 32
+        s_sub = tl.reshape(s, (NSUB, 32, H))
+        m_sub = tl.max(s_sub, 1)  # [NSUB, H]
+        safe_m = tl.where(m_sub == float("-inf"), 0.0, m_sub)
+        l_sub = tl.sum(tl.exp2(s_sub - safe_m[:, None, :]), 1)  # [NSUB, H]
+        sb_idx = pid * NSUB + tl.arange(0, NSUB)
+        tl.store(M_out + sb_idx[:, None] * H + h[None, :], m_sub)
+        tl.store(L_out + sb_idx[:, None] * H + h[None, :], l_sub)
 
 
-@triton.jit
-def _select_blocks(M_in, L_in, Me, Le, Mt_out, InvLt_out, Lcoded_out, Lkept_out, ActIdx, ActCount,
-                   nb_sub, NB_SUB, skip_eps, H: tl.constexpr, BLK: tl.constexpr, SKIP: tl.constexpr):
-    # why: per-batch single-block GPU reduction of sub-block stats + merge with exact sinks/window (Me, Le) + optional stream compaction
-    # of active 32-token blocks (max_h normalized block mass >= skip_eps). Zero CPU sync, 100% CUDA-graph compatible.
-    pb = tl.program_id(0)
-    M_in = M_in + pb.to(tl.int64) * NB_SUB * H
-    L_in = L_in + pb.to(tl.int64) * NB_SUB * H
-    Me = Me + pb * H
-    Le = Le + pb * H
-    Mt_out = Mt_out + pb * H
-    InvLt_out = InvLt_out + pb * H
-    Lcoded_out = Lcoded_out + pb * H
-    Lkept_out = Lkept_out + pb * H
-    ActIdx = ActIdx + pb.to(tl.int64) * NB_SUB
-    ActCount = ActCount + pb
-    h = tl.arange(0, H)
-    me = tl.load(Me + h)
-    le = tl.load(Le + h)
-    mc = tl.full((H,), float("-inf"), tl.float32)
-    for b0 in range(0, nb_sub, BLK):
-        b = b0 + tl.arange(0, BLK)
-        valid = b < nb_sub
-        mb = tl.load(M_in + b[:, None] * H + h[None, :], mask=valid[:, None], other=float("-inf"))
-        mc = tl.maximum(mc, tl.max(mb, 0))
-    mt = tl.maximum(mc, me)
-    lc = tl.zeros((H,), tl.float32)
-    for b0 in range(0, nb_sub, BLK):
-        b = b0 + tl.arange(0, BLK)
-        valid = b < nb_sub
-        mb = tl.load(M_in + b[:, None] * H + h[None, :], mask=valid[:, None], other=float("-inf"))
-        lb = tl.load(L_in + b[:, None] * H + h[None, :], mask=valid[:, None], other=0.0)
-        lc += tl.sum(lb * tl.exp2(mb - mt[None, :]), 0)
-    lt = lc + le * tl.exp2(me - mt)
-    inv_lt = 1.0 / lt
-    tl.store(Mt_out + h, mt)
-    tl.store(InvLt_out + h, inv_lt)
-    tl.store(Lcoded_out + h, lc)
-    if SKIP:
-        offset = tl.zeros((), tl.int32)
-        lkept = tl.zeros((H,), tl.float32)
+    @triton.jit
+    def _select_blocks(M_in, L_in, Me, Le, Mt_out, InvLt_out, Lcoded_out, Lkept_out, ActIdx, ActCount,
+                       nb_sub, NB_SUB, skip_eps, H: tl.constexpr, BLK: tl.constexpr, SKIP: tl.constexpr):
+        # why: per-batch single-block GPU reduction of sub-block stats + merge with exact sinks/window (Me, Le) + optional stream compaction
+        # of active 32-token blocks (max_h normalized block mass >= skip_eps). Zero CPU sync, 100% CUDA-graph compatible.
+        pb = tl.program_id(0)
+        M_in = M_in + pb.to(tl.int64) * NB_SUB * H
+        L_in = L_in + pb.to(tl.int64) * NB_SUB * H
+        Me = Me + pb * H
+        Le = Le + pb * H
+        Mt_out = Mt_out + pb * H
+        InvLt_out = InvLt_out + pb * H
+        Lcoded_out = Lcoded_out + pb * H
+        Lkept_out = Lkept_out + pb * H
+        ActIdx = ActIdx + pb.to(tl.int64) * NB_SUB
+        ActCount = ActCount + pb
+        h = tl.arange(0, H)
+        me = tl.load(Me + h)
+        le = tl.load(Le + h)
+        mc = tl.full((H,), float("-inf"), tl.float32)
+        for b0 in range(0, nb_sub, BLK):
+            b = b0 + tl.arange(0, BLK)
+            valid = b < nb_sub
+            mb = tl.load(M_in + b[:, None] * H + h[None, :], mask=valid[:, None], other=float("-inf"))
+            mc = tl.maximum(mc, tl.max(mb, 0))
+        mt = tl.maximum(mc, me)
+        lc = tl.zeros((H,), tl.float32)
         for b0 in range(0, nb_sub, BLK):
             b = b0 + tl.arange(0, BLK)
             valid = b < nb_sub
             mb = tl.load(M_in + b[:, None] * H + h[None, :], mask=valid[:, None], other=float("-inf"))
             lb = tl.load(L_in + b[:, None] * H + h[None, :], mask=valid[:, None], other=0.0)
-            w = lb * tl.exp2(mb - mt[None, :])
-            keep = valid & (tl.max(w * inv_lt[None, :], 1) >= skip_eps)
-            keep_i = keep.to(tl.int32)
-            pos = offset + tl.cumsum(keep_i, 0) - 1
-            tl.store(ActIdx + pos, b, mask=keep)
-            offset += tl.sum(keep_i, 0)
-            lkept += tl.sum(tl.where(keep[:, None], w, 0.0), 0)
-        tl.store(ActCount, offset)
-        tl.store(Lkept_out + h, lkept)
-    else:
-        tl.store(Lkept_out + h, lc)
+            lc += tl.sum(lb * tl.exp2(mb - mt[None, :]), 0)
+        lt = lc + le * tl.exp2(me - mt)
+        inv_lt = 1.0 / lt
+        tl.store(Mt_out + h, mt)
+        tl.store(InvLt_out + h, inv_lt)
+        tl.store(Lcoded_out + h, lc)
+        if SKIP:
+            offset = tl.zeros((), tl.int32)
+            lkept = tl.zeros((H,), tl.float32)
+            for b0 in range(0, nb_sub, BLK):
+                b = b0 + tl.arange(0, BLK)
+                valid = b < nb_sub
+                mb = tl.load(M_in + b[:, None] * H + h[None, :], mask=valid[:, None], other=float("-inf"))
+                lb = tl.load(L_in + b[:, None] * H + h[None, :], mask=valid[:, None], other=0.0)
+                w = lb * tl.exp2(mb - mt[None, :])
+                keep = valid & (tl.max(w * inv_lt[None, :], 1) >= skip_eps)
+                keep_i = keep.to(tl.int32)
+                pos = offset + tl.cumsum(keep_i, 0) - 1
+                tl.store(ActIdx + pos, b, mask=keep)
+                offset += tl.sum(keep_i, 0)
+                lkept += tl.sum(tl.where(keep[:, None], w, 0.0), 0)
+            tl.store(ActCount, offset)
+            tl.store(Lkept_out + h, lkept)
+        else:
+            tl.store(Lkept_out + h, lc)
 
 
-@triton.jit
-def _values(Zp, S_in, Mg, U, t_lo, n_tok, NP, per_split, splits, R2_STRIDE, ZP_B_STRIDE, G2, S2,
-            R2: tl.constexpr, H: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, STAGES: tl.constexpr):
-    # why: exact pass 2: sum_t exp2(s_t - mt) (idx_t - 8) over this split's tokens for bytes [BV pk, BV pk + BV), stored [even | odd]
-    pk = tl.program_id(0)
-    ps = tl.program_id(1)
-    pb = tl.program_id(2)
-    Zp = Zp + pb.to(tl.int64) * ZP_B_STRIDE
-    S_in = S_in + pb.to(tl.int64) * H * NP
-    Mg = Mg + pb * H
-    h = tl.arange(0, H)
-    k_off = pk * BV
-    j_out = k_off + tl.arange(0, BV)
-    j_raw = tl.where(k_off < G2, k_off, S2 + k_off - G2) + tl.arange(0, BV)
-    j_in = tl.where(j_raw < R2_STRIDE, j_raw, j_raw - (R2_STRIDE - G2))
-    m = tl.load(Mg + h)
-    acc_lo = tl.zeros((H, BV), tl.float32)
-    acc_hi = tl.zeros((H, BV), tl.float32)
-    start = ps * per_split
-    stop = tl.minimum(start + per_split, n_tok)
-    for t0 in tl.range(start, stop, BT, num_stages=STAGES):
-        i = t0 + tl.arange(0, BT)
-        valid = i < stop
-        s = tl.load(S_in + h[:, None] * NP + i[None, :], mask=valid[None, :], other=float("-inf"))
-        p = tl.exp2(s - m[:, None]).to(tl.float16)
-        zp = tl.load(Zp + (t_lo + i)[:, None].to(tl.int64) * R2_STRIDE + j_in[None, :], mask=valid[:, None], other=0)
-        lo, hi = _nibbles(zp)
-        acc_lo = tl.dot(p, lo, acc_lo)
-        acc_hi = tl.dot(p, hi, acc_hi)
-    base = U + (pb.to(tl.int64) * splits + ps) * H * (2 * R2) + h[:, None] * (2 * R2) + j_out[None, :]
-    tl.store(base, acc_lo)
-    tl.store(base + R2, acc_hi)
+    @triton.jit
+    def _values(Zp, S_in, Mg, U, t_lo, n_tok, NP, per_split, splits, R2_STRIDE, ZP_B_STRIDE, G2, S2,
+                R2: tl.constexpr, H: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, STAGES: tl.constexpr):
+        # why: exact pass 2: sum_t exp2(s_t - mt) (idx_t - 8) over this split's tokens for bytes [BV pk, BV pk + BV), stored [even | odd]
+        pk = tl.program_id(0)
+        ps = tl.program_id(1)
+        pb = tl.program_id(2)
+        Zp = Zp + pb.to(tl.int64) * ZP_B_STRIDE
+        S_in = S_in + pb.to(tl.int64) * H * NP
+        Mg = Mg + pb * H
+        h = tl.arange(0, H)
+        k_off = pk * BV
+        j_out = k_off + tl.arange(0, BV)
+        j_raw = tl.where(k_off < G2, k_off, S2 + k_off - G2) + tl.arange(0, BV)
+        j_in = tl.where(j_raw < R2_STRIDE, j_raw, j_raw - (R2_STRIDE - G2))
+        m = tl.load(Mg + h)
+        acc_lo = tl.zeros((H, BV), tl.float32)
+        acc_hi = tl.zeros((H, BV), tl.float32)
+        start = ps * per_split
+        stop = tl.minimum(start + per_split, n_tok)
+        for t0 in tl.range(start, stop, BT, num_stages=STAGES):
+            i = t0 + tl.arange(0, BT)
+            valid = i < stop
+            s = tl.load(S_in + h[:, None] * NP + i[None, :], mask=valid[None, :], other=float("-inf"))
+            p = tl.exp2(s - m[:, None]).to(tl.float16)
+            zp = tl.load(Zp + (t_lo + i)[:, None].to(tl.int64) * R2_STRIDE + j_in[None, :], mask=valid[:, None], other=0)
+            lo, hi = _nibbles(zp)
+            acc_lo = tl.dot(p, lo, acc_lo)
+            acc_hi = tl.dot(p, hi, acc_hi)
+        base = U + (pb.to(tl.int64) * splits + ps) * H * (2 * R2) + h[:, None] * (2 * R2) + j_out[None, :]
+        tl.store(base, acc_lo)
+        tl.store(base + R2, acc_hi)
 
 
-@triton.jit
-def _values_sparse(Zp, S_in, Mg, ActIdx, ActCount, U, t_lo, n_tok, NP, NB_SUB, splits, R2_STRIDE, ZP_B_STRIDE, G2, S2,
-                   R2: tl.constexpr, H: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, STAGES: tl.constexpr):
-    # why: sparse pass 2 over only the compacted active 32-token blocks ActIdx[0..ActCount), evenly split across splits on GPU
-    pk = tl.program_id(0)
-    ps = tl.program_id(1)
-    pb = tl.program_id(2)
-    Zp = Zp + pb.to(tl.int64) * ZP_B_STRIDE
-    S_in = S_in + pb.to(tl.int64) * H * NP
-    Mg = Mg + pb * H
-    ActIdx = ActIdx + pb.to(tl.int64) * NB_SUB
-    ActCount = ActCount + pb
-    h = tl.arange(0, H)
-    k_off = pk * BV
-    j_out = k_off + tl.arange(0, BV)
-    j_raw = tl.where(k_off < G2, k_off, S2 + k_off - G2) + tl.arange(0, BV)
-    j_in = tl.where(j_raw < R2_STRIDE, j_raw, j_raw - (R2_STRIDE - G2))
-    m = tl.load(Mg + h)
-    n_act = tl.load(ActCount)
-    per = (n_act + splits - 1) // splits
-    start = ps * per
-    stop = tl.minimum(start + per, n_act)
-    acc_lo = tl.zeros((H, BV), tl.float32)
-    acc_hi = tl.zeros((H, BV), tl.float32)
-    for a_i in tl.range(start, stop, 1, num_stages=STAGES):
-        b = tl.load(ActIdx + a_i)
-        i = b * BT + tl.arange(0, BT)
-        valid = i < n_tok
-        s = tl.load(S_in + h[:, None] * NP + i[None, :], mask=valid[None, :], other=float("-inf"))
-        p = tl.exp2(s - m[:, None]).to(tl.float16)
-        zp = tl.load(Zp + (t_lo + i)[:, None].to(tl.int64) * R2_STRIDE + j_in[None, :], mask=valid[:, None], other=0)
-        lo, hi = _nibbles(zp)
-        acc_lo = tl.dot(p, lo, acc_lo)
-        acc_hi = tl.dot(p, hi, acc_hi)
-    base = U + (pb.to(tl.int64) * splits + ps) * H * (2 * R2) + h[:, None] * (2 * R2) + j_out[None, :]
-    tl.store(base, acc_lo)
-    tl.store(base + R2, acc_hi)
+    @triton.jit
+    def _values_sparse(Zp, S_in, Mg, ActIdx, ActCount, U, t_lo, n_tok, NP, NB_SUB, splits, R2_STRIDE, ZP_B_STRIDE, G2, S2,
+                       R2: tl.constexpr, H: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, STAGES: tl.constexpr):
+        # why: sparse pass 2 over only the compacted active 32-token blocks ActIdx[0..ActCount), evenly split across splits on GPU
+        pk = tl.program_id(0)
+        ps = tl.program_id(1)
+        pb = tl.program_id(2)
+        Zp = Zp + pb.to(tl.int64) * ZP_B_STRIDE
+        S_in = S_in + pb.to(tl.int64) * H * NP
+        Mg = Mg + pb * H
+        ActIdx = ActIdx + pb.to(tl.int64) * NB_SUB
+        ActCount = ActCount + pb
+        h = tl.arange(0, H)
+        k_off = pk * BV
+        j_out = k_off + tl.arange(0, BV)
+        j_raw = tl.where(k_off < G2, k_off, S2 + k_off - G2) + tl.arange(0, BV)
+        j_in = tl.where(j_raw < R2_STRIDE, j_raw, j_raw - (R2_STRIDE - G2))
+        m = tl.load(Mg + h)
+        n_act = tl.load(ActCount)
+        per = (n_act + splits - 1) // splits
+        start = ps * per
+        stop = tl.minimum(start + per, n_act)
+        acc_lo = tl.zeros((H, BV), tl.float32)
+        acc_hi = tl.zeros((H, BV), tl.float32)
+        for a_i in tl.range(start, stop, 1, num_stages=STAGES):
+            b = tl.load(ActIdx + a_i)
+            i = b * BT + tl.arange(0, BT)
+            valid = i < n_tok
+            s = tl.load(S_in + h[:, None] * NP + i[None, :], mask=valid[None, :], other=float("-inf"))
+            p = tl.exp2(s - m[:, None]).to(tl.float16)
+            zp = tl.load(Zp + (t_lo + i)[:, None].to(tl.int64) * R2_STRIDE + j_in[None, :], mask=valid[:, None], other=0)
+            lo, hi = _nibbles(zp)
+            acc_lo = tl.dot(p, lo, acc_lo)
+            acc_hi = tl.dot(p, hi, acc_hi)
+        base = U + (pb.to(tl.int64) * splits + ps) * H * (2 * R2) + h[:, None] * (2 * R2) + j_out[None, :]
+        tl.store(base, acc_lo)
+        tl.store(base + R2, acc_hi)
 
 
 @dataclass
@@ -294,6 +302,8 @@ class Decoder:
     def __init__(self, r: int, Hq: int, Hkv: int, d: int, theta: float, S_max: int, device: torch.device,
                  cfg: dict[str, int] | None = None, skip_eps: float = 0.0, B: int = 1,
                  inv_freq: torch.Tensor | None = None) -> None:
+        if triton is None:
+            raise ModuleNotFoundError("The CUDA Decoder requires Triton.", name="triton")
         self.r, self.Hq, self.Hkv, self.d, self.B = r, Hq, Hkv, d, B
         self.g = Hq // Hkv
         self.skip_eps = float(skip_eps)

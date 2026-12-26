@@ -14,6 +14,7 @@ Usage:
 from __future__ import annotations
 
 import dataclasses
+import weakref
 from dataclasses import dataclass
 from typing import Any
 
@@ -210,7 +211,9 @@ class _KVBitsLayerProxy(CacheLayerMixin):
 
     def __init__(self, cache: "KVBitsCache", layer_idx: int) -> None:
         super().__init__()
-        self.cache = cache
+        # The cache owns its proxies. A strong back-reference would retain every
+        # batch's GPU buffers until Python next runs cyclic garbage collection.
+        self.cache = weakref.proxy(cache)
         self.layer_idx = layer_idx
         self.is_initialized = True
 
@@ -252,6 +255,7 @@ class KVBitsCache(Cache):
         self._seen = 0
         self._prefill_h: torch.Tensor | None = None
         self._prefill_n = 0
+        self._prefill_row: int | None = None
         self._cur_pos = 0
         super().__init__(layers=[_KVBitsLayerProxy(self, l) for l in range(L)])
 
@@ -273,7 +277,9 @@ class KVBitsCache(Cache):
                       cache_kwargs: dict[str, Any] | None = None) -> tuple[Any, Any]:
         # Expects [B, H_kv, q_len, d]
         b, _, q_len, _ = key_states.shape
-        assert b == self.batch_size, f"Expected batch_size={self.batch_size}, got {b}"
+        row = self._prefill_row
+        expected = 1 if row is not None else self.batch_size
+        assert b == expected, f"Expected batch_size={expected}, got {b}"
         p0 = self._seen
         if q_len > 1:
             assert p0 == 0, "Chunked/multi-turn prefill after decode is not yet enabled; pass q_len=1 after initial prefill"
@@ -281,16 +287,21 @@ class KVBitsCache(Cache):
             if layer_idx == 0:
                 self._prefill_n = q_len
                 self._prefill_h = self.codec.e_bias.view(1, 1, -1).expand(b, q_len, -1).clone()
-            # Fill exact sinks and recent window
+            # Serial prefill writes directly into one row of the final cache.
+            # Only the accumulator and the model activations scale with the input batch.
+            start = 0 if row is None else row
+            kx = self.kx[layer_idx, start : start + b]
+            vx = self.vx[layer_idx, start : start + b]
             if q_len <= self.sinks + self.window:
-                self.kx[layer_idx, :, :, :q_len] = key_states
-                self.vx[layer_idx, :, :, :q_len] = value_states
+                kx[:, :, :q_len] = key_states
+                vx[:, :, :q_len] = value_states
             else:
-                self.kx[layer_idx, :, :, : self.sinks] = key_states[:, :, : self.sinks]
-                self.vx[layer_idx, :, :, : self.sinks] = value_states[:, :, : self.sinks]
+                kx[:, :, : self.sinks] = key_states[:, :, : self.sinks]
+                vx[:, :, : self.sinks] = value_states[:, :, : self.sinks]
                 t = torch.arange(q_len - self.window, q_len, device=key_states.device)
-                self.kx[layer_idx, :, :, self.sinks + t % self.window] = key_states[:, :, q_len - self.window : q_len]
-                self.vx[layer_idx, :, :, self.sinks + t % self.window] = value_states[:, :, q_len - self.window : q_len]
+                slots = self.sinks + t % self.window
+                kx[:, :, slots] = key_states[:, :, q_len - self.window : q_len]
+                vx[:, :, slots] = value_states[:, :, q_len - self.window : q_len]
             assert self._prefill_h is not None
             for bi in range(b):
                 for i in range(0, q_len, 4096):
@@ -304,7 +315,7 @@ class KVBitsCache(Cache):
                 for bi in range(b):
                     for i in range(0, q_len, 4096):
                         e = min(q_len, i + 4096)
-                        self.Zp[bi, i:e] = self.codec.quantize_pack(self._prefill_h[bi, i:e])
+                        self.Zp[start + bi, i:e] = self.codec.quantize_pack(self._prefill_h[bi, i:e])
                 self._prefill_h = None
                 self._seen = q_len
             return key_states, value_states
@@ -385,6 +396,72 @@ class KVBitsCache(Cache):
         oc = oc + p_c.sum(1, keepdim=True) * ly.cV_f[kvh]
         oe = torch.bmm(p_e.view(c.H_kv, g, -1), self.vx[layer_idx, bi].float()).view(c.H_q, c.d)
         return oc + oe
+
+
+@torch.no_grad()
+def serial_prefill(
+    model: torch.nn.Module,
+    codec: Codec,
+    input_ids: torch.Tensor,
+    output_tokens: int,
+    dtype: torch.dtype | None = None,
+    *,
+    attention_mask: torch.Tensor | None = None,
+) -> tuple[KVBitsCache, torch.Tensor]:
+    """Prefill equal-length, unpadded prompts individually into a single decode batch.
+
+    Returns the cache at the end of the prompts and the first greedy tokens [B, 1].
+    The cache has one shared position. Pass the tokenizer's mask to detect padding.
+    """
+    if input_ids.ndim != 2 or input_ids.shape[0] == 0:
+        raise ValueError("Expected a nonempty [batch, length] input_ids tensor")
+    batch, length = input_ids.shape
+    if length <= codec.sinks + codec.window:
+        raise ValueError(f"Serial prefill requires prompts longer than {codec.sinks + codec.window} tokens")
+    if output_tokens < 1:
+        raise ValueError("output_tokens must be positive")
+    if attention_mask is not None and (attention_mask.shape != input_ids.shape or not torch.all(attention_mask == 1)):
+        raise ValueError("Serial prefill requires equal-length prompts without padding")
+    if model.training or input_ids.device != codec.device:
+        raise ValueError("Use model.eval() and place input_ids on the codec device")
+    if getattr(model.config, "_attn_implementation", None) != "kvbits":
+        raise ValueError('Load the model with attn_implementation="kvbits" for compressed decode')
+    if dtype is None:
+        dtype = next(model.parameters()).dtype
+
+    cache = KVBitsCache(codec, max_len=length + output_tokens, batch_size=batch, dtype=dtype)
+    first = input_ids.new_empty((batch, 1))
+    for row in range(batch):
+        # Each independent prompt starts at position zero, including RoPE.
+        cache._seen = 0
+        cache._prefill_row = row
+        out = model(input_ids[row : row + 1], past_key_values=cache, use_cache=True, logits_to_keep=1)
+        if cache.get_seq_length() != length or cache._prefill_h is not None:
+            raise RuntimeError("Model did not finish populating the KVBits cache")
+        first[row] = out.logits[0, -1].argmax()
+        del out
+    cache._prefill_row = None
+    return cache, first
+
+
+@torch.no_grad()
+def greedy_decode(
+    model: torch.nn.Module, cache: KVBitsCache, first: torch.Tensor, output_tokens: int,
+) -> torch.Tensor:
+    """Generate a fixed number of tokens per row, including the first token from prefill.
+
+    All rows advance together. This benchmark loop deliberately continues past EOS.
+    """
+    if first.shape != (cache.batch_size, 1) or first.device != cache.codec.device:
+        raise ValueError("Expected first tokens of shape [batch, 1] on the cache device")
+    if output_tokens < 1 or cache.get_seq_length() + output_tokens - 1 > cache.max_len:
+        raise ValueError("output_tokens must be positive and fit in the cache")
+    tokens = [first]
+    for _ in range(output_tokens - 1):
+        out = model(tokens[-1], past_key_values=cache, use_cache=True, logits_to_keep=1)
+        tokens.append(out.logits[:, -1].argmax(dim=-1, keepdim=True))
+        del out
+    return torch.cat(tokens, dim=1)
 
 
 def kvbits_attention_forward(
