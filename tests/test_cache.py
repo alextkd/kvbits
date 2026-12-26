@@ -89,6 +89,63 @@ def _make_serial_prefill_model() -> tuple[Qwen3ForCausalLM, kvb.Codec]:
     return Qwen3ForCausalLM(cfg).float().eval(), _make_dummy_codec(cfg, 256, 128, 64)
 
 
+def test_short_prompt_crosses_exact_window() -> None:
+    _, codec = _make_serial_prefill_model()
+    boundary = codec.sinks + codec.window
+    length = boundary + 2 * codec.block
+    keys, values = torch.randn(2, codec.num_layers, 1, codec.H_kv, length, codec.d)
+    full = kvb.KVBitsCache(codec, max_len=length, dtype=torch.float32)
+    for layer in range(codec.num_layers):
+        full.update(keys[layer], values[layer], layer)
+    for prompt in (2, boundary):
+        cache = kvb.KVBitsCache(codec, max_len=length, dtype=torch.float32)
+        for layer in range(codec.num_layers):
+            cache.update(keys[layer, :, :, :prompt], values[layer, :, :, :prompt], layer)
+        assert cache.compressed_tokens == 0
+        for pos in range(prompt, length):
+            for layer in range(codec.num_layers):
+                cache.update(keys[layer, :, :, pos:pos + 1], values[layer, :, :, pos:pos + 1], layer)
+            end = pos + 1 - codec.window
+            if end > codec.sinks:
+                used = slice(codec.sinks, end)
+                assert torch.equal(cache.Zp[:, used], full.Zp[:, used])
+        assert cache.compressed_tokens == length - boundary
+        assert torch.equal(cache.kx, full.kx)
+        assert torch.equal(cache.vx, full.vx)
+
+
+def test_batched_code_attention_matches_explicit_kv_with_wrapping_sector() -> None:
+    from kvbits.codes import rope_offset
+    from kvbits.decode_kernel import LOG2E
+
+    model, _ = _make_serial_prefill_model()
+    c = _make_dummy_codec(model.config, r=256, r_layer=192, g=64)
+    layer = c.layers[0]
+    layer.s2 = 96  # bytes 96..127, then wrap to 32..63 after the global band
+    layer.sK.uniform_(0.1, 0.3)
+    layer.sV.uniform_(0.2, 0.6)
+    batch, n = 3, 17
+    length = c.sinks + n + c.window
+    cache = kvb.KVBitsCache(c, max_len=length, batch_size=batch, dtype=torch.float32)
+    cache._cur_pos = length - 1
+    cache.kx.normal_()
+    cache.vx.normal_()
+    codes = torch.randint(0, 16, (batch, n, c.r)).float() * 2 - 15
+    cache.Zp[:, c.sinks:c.sinks + n] = kvb.pack(codes.flatten(0, 1)).reshape(batch, n, -1)
+    band = torch.cat([codes[..., :64], codes[..., 192:], codes[..., 64:128]], -1)
+    z = torch.cat([band[..., ::2], band[..., 1::2]], -1)
+    k = torch.einsum("bnr,hdr->bhnd", z, layer.WK.float())
+    k = (k * layer.sK[:, None, None] + layer.cK_f[:, None, :]) * (c.d**0.5 / LOG2E)
+    k += rope_offset(layer.mu, torch.arange(c.sinks, c.sinks + n), c.theta, c.d)
+    v = torch.einsum("bnr,hrd->bhnd", z, layer.WV.float())
+    v = v * layer.sV[:, None, None] + layer.cV_f[:, None, :]
+    q = torch.randn(batch, c.H_q, 1, c.d)
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q, torch.cat([k, cache.kx[0]], 2), torch.cat([v, cache.vx[0]], 2), enable_gqa=True,
+    )
+    torch.testing.assert_close(cache.attend(0, q), expected.transpose(1, 2), atol=1e-5, rtol=1e-5)
+
+
 @torch.no_grad()
 def _greedy_reference(
     model: Qwen3ForCausalLM, codec: kvb.Codec, input_ids: torch.Tensor, output_tokens: int,
@@ -207,6 +264,9 @@ def test_serial_benchmark_cli() -> None:
         assert stats == json.loads((root / "report.json").read_text())
     assert stats["matches_independent_decode"] == {"0": True, "1": True}
     assert stats["decode_steps"] == 17 and stats["final_cache_length"] == 65
+    assert stats["model_device"] == stats["cache_device"] == stats["output_device"] == "cpu"
+    assert stats["code_bytes_per_token"] == codec.r // 2
+    assert stats["compressed_tokens_per_row"] == 65 - codec.sinks - codec.window
     assert stats["decode"]["tok_s"] == 34 / stats["decode"]["seconds"]
     total = stats["prefill"]["seconds"] + stats["decode"]["seconds"]
     assert stats["output_tok_s_including_prefill"] == 36 / total
@@ -252,6 +312,8 @@ def test_folded_encoder_exactness() -> None:
 
 if __name__ == "__main__":
     test_hf_generate_dense_and_band()
+    test_short_prompt_crosses_exact_window()
+    test_batched_code_attention_matches_explicit_kv_with_wrapping_sector()
     test_serial_prefill_matches_batched_and_independent_decoding()
     test_serial_prefill_single_output_token_and_validation()
     test_serial_benchmark_cli()

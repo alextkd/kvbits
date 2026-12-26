@@ -52,15 +52,14 @@ def bench_serial(args: argparse.Namespace) -> None:
     import kvbits as kvb
 
     os.environ["KVBITS_MODEL"] = args.model
-    from kvbits.common import MODEL, gpu_lock, wiki_tokens
+    from kvbits.common import MODEL, gpu_lock, inference_device, memory_stats, synchronize, wiki_tokens
 
     if args.batch_size < 1 or args.ctx < 1 or args.new_tokens < 2:
         raise ValueError("Use positive --batch-size and --ctx, and --new-tokens >= 2 to measure decode")
     if not 0 <= args.verify_rows <= args.batch_size:
         raise ValueError("--verify-rows must be between zero and --batch-size")
-    cuda = args.device == "cuda"
-    if cuda and not torch.cuda.is_available():
-        raise RuntimeError("CUDA unavailable. Use --device cpu for small correctness checks.")
+    device = inference_device(args.device)
+    cuda = device.type == "cuda"
     if not Path(args.codec).is_file():
         raise FileNotFoundError(args.codec)
     tok = AutoTokenizer.from_pretrained(MODEL)
@@ -72,26 +71,20 @@ def bench_serial(args: argparse.Namespace) -> None:
     prompts = prompt_windows(tokens, args.batch_size, args.ctx)
 
     def start_phase() -> float:
+        synchronize(device)
         if cuda:
-            torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
         return time.perf_counter()
 
     def finish_phase(start: float) -> dict[str, float]:
-        if cuda:
-            torch.cuda.synchronize()
+        synchronize(device)
         stats = {"seconds": time.perf_counter() - start}
-        if cuda:
-            stats.update(
-                allocated_GB=torch.cuda.memory_allocated() / 1e9,
-                peak_allocated_GB=torch.cuda.max_memory_allocated() / 1e9,
-                peak_reserved_GB=torch.cuda.max_memory_reserved() / 1e9,
-            )
+        stats.update(memory_stats(device))
         return stats
 
     kvb.register_attention()
     with gpu_lock(), torch.no_grad():
-        dtype = torch.bfloat16 if cuda else torch.float32
+        dtype = torch.float32 if device.type == "cpu" else torch.bfloat16
         codec = kvb.Codec.load(args.codec, device=args.device)
         model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=dtype, attn_implementation="kvbits")
         model.to(args.device).eval()
@@ -105,6 +98,9 @@ def bench_serial(args: argparse.Namespace) -> None:
         generated = kvb.greedy_decode(model, cache, first, args.new_tokens)
         decode = finish_phase(start)
         final_length = cache.get_seq_length()
+        cache_device = str(cache.Zp.device)
+        compressed_tokens = cache.compressed_tokens
+        code_bytes = cache.Zp.size(-1) * cache.Zp.element_size()
         del cache
         matches = verify_rows(model, codec, prompts, generated, args.verify_rows) if args.verify_rows else None
 
@@ -115,7 +111,10 @@ def bench_serial(args: argparse.Namespace) -> None:
     decode["tok_s_per_request"] = steps / decode["seconds"]
     decode["tok_s"] = args.batch_size * decode["tok_s_per_request"]
     report = {
-        "model": args.model, "codec": args.codec, "device": torch.cuda.get_device_name() if cuda else "cpu",
+        "model": args.model, "codec": args.codec, "device": torch.cuda.get_device_name() if cuda else device.type,
+        "model_device": str(model.device), "cache_device": cache_device, "output_device": str(generated.device),
+        "dtype": str(model.dtype), "code_bytes_per_token": code_bytes,
+        "compressed_tokens_per_row": compressed_tokens,
         "corpus": args.text_file or "WikiText-2 validation", "batch_size": args.batch_size,
         "prompt_tokens_per_row": args.ctx, "output_tokens_per_row": args.new_tokens,
         "prefill": prefill, "decode": decode, "decode_steps": steps,

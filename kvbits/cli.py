@@ -45,30 +45,42 @@ def cmd_generate(args: argparse.Namespace) -> int:
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
     import kvbits as kvb
-    from kvbits.common import CACHE, DEV, MODEL
+    from kvbits.common import CACHE, MODEL, inference_device, memory_stats, synchronize
 
+    device = inference_device(args.device)
+    dtype = torch.float32 if device.type == "cpu" else torch.bfloat16
     kvb.register_attention()
     codec_path = args.codec or os.path.join(CACHE, "heal", f"{args.pair}_folded.pt")
     tok = AutoTokenizer.from_pretrained(MODEL)
-    codec = kvb.Codec.load(codec_path, device=DEV)
-    model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16, attn_implementation="kvbits").to(DEV).eval()
+    codec = kvb.Codec.load(codec_path, device=device)
+    model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=dtype, attn_implementation="kvbits").to(device).eval()
     text = open(args.prompt_file).read() if args.prompt_file else args.prompt
     if not args.raw and getattr(tok, "chat_template", None):
         try:
             text = tok.apply_chat_template([{"role": "user", "content": text}], tokenize=False, add_generation_prompt=True, enable_thinking=False)
         except TypeError:
             text = tok.apply_chat_template([{"role": "user", "content": text}], tokenize=False, add_generation_prompt=True)
-    ids = tok(text, return_tensors="pt")["input_ids"].to(DEV)
-    cache = kvb.KVBitsCache(codec, max_len=max(args.max_len, ids.shape[1] + args.max_new_tokens + 64))
-    torch.cuda.synchronize()
-    t0 = time.time()
+    inputs = tok(text, return_tensors="pt").to(device)
+    ids = inputs.input_ids
+    cache = kvb.KVBitsCache(codec, max_len=max(args.max_len, ids.shape[1] + args.max_new_tokens), dtype=dtype)
+    synchronize(device)
+    t0 = time.perf_counter()
     with torch.no_grad():
-        out = model.generate(ids, max_new_tokens=args.max_new_tokens, do_sample=False, past_key_values=cache, use_cache=True, pad_token_id=tok.eos_token_id)
-    torch.cuda.synchronize()
-    dt = time.time() - t0
+        out = model.generate(
+            ids, attention_mask=inputs.attention_mask, max_new_tokens=args.max_new_tokens,
+            do_sample=False, temperature=None, top_p=None, top_k=None,
+            past_key_values=cache, use_cache=True,
+            pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
+        )
+    synchronize(device)
+    dt = time.perf_counter() - t0
     gen = tok.decode(out[0, ids.shape[1] :], skip_special_tokens=True)
     print(gen)
-    print(f"\n[kvbits: prompt={ids.shape[1]} tok, gen={out.shape[1] - ids.shape[1]} tok, {dt:.2f}s, vram={torch.cuda.memory_allocated()/1e9:.2f} GB]", file=sys.stderr)
+    stats = memory_stats(device)
+    memory = f", allocated={stats['allocated_GB']:.2f} GB" if stats else ""
+    print(f"\n[kvbits: device={model.device}, cache={cache.Zp.device}, output={out.device}, "
+          f"prompt={ids.shape[1]} tok, gen={out.shape[1] - ids.shape[1]} tok, "
+          f"compressed={cache.compressed_tokens} tok, {dt:.2f}s{memory}]", file=sys.stderr)
     return 0
 
 
@@ -86,6 +98,7 @@ def main(argv: list[str] | None = None) -> None:
     pf.set_defaults(fn=cmd_fold)
 
     pg = sub.add_parser("generate", help="Run drop-in Hugging Face generation with KVBitsCache")
+    pg.add_argument("--device", choices=["cuda", "mps", "cpu"], help="Default selects CUDA, then MPS, then CPU")
     pg.add_argument("--model", default="Qwen3-4B")
     pg.add_argument("--pair", default="sector1536_long")
     pg.add_argument("--codec", default="")
@@ -104,7 +117,7 @@ def main(argv: list[str] | None = None) -> None:
     ps.add_argument("--new-tokens", type=int, default=64, help="Tokens per row, including the first token from prefill")
     ps.add_argument("--text-file", help="UTF-8 corpus for prompt windows (default: WikiText-2 validation)")
     ps.add_argument("--verify-rows", type=int, default=0, help="Compare N rows with independent generation after timing")
-    ps.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    ps.add_argument("--device", choices=["cuda", "mps", "cpu"], default="cuda")
     ps.add_argument("--output", help="Also write the JSON report to this file")
     ps.set_defaults(fn=bench_serial)
 

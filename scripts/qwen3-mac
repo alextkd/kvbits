@@ -1,0 +1,18 @@
+#!/bin/sh
+# Run the local Qwen3-4B model and folded KVBits codec on Apple Silicon.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cli="$root/cache/mac/venv/bin/kvbits"
+if [ ! -x "$cli" ]; then
+    cli=kvbits
+fi
+export PYTORCH_ENABLE_MPS_FALLBACK=0 HF_HUB_OFFLINE=1
+export KVBITS_MPS_MEMORY_GB="${KVBITS_MPS_MEMORY_GB:-17}"
+codec="$HOME/kvbits-downloads/kvbits_qwen3-4b_sector1536_r4096_folded.pt"
+command=generate
+if [ "${1:-}" = bench-serial ]; then
+    command=bench-serial
+    shift
+    set -- --batch-size 2 --ctx 512 --new-tokens 18 --text-file "$root/README.md" "$@"
+fi
+exec "$cli" "$command" --device mps --model Qwen/Qwen3-4B --codec "$codec" "$@"

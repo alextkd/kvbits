@@ -61,7 +61,7 @@ pip install -e .
 pip install -e ".[eval]"
 ```
 
-CUDA decoding requires Triton. The CPU reference path can run small correctness tests without Triton on macOS. The serial prefill tests use PyTorch 2.8 and Transformers 4.57.3.
+CUDA decoding requires Triton. Generation and the serial benchmark also support PyTorch on Apple Silicon (`--device mps`) and CPU (`--device cpu`). The serial prefill tests use PyTorch 2.8 and Transformers 4.57.3.
 
 ---
 
@@ -77,6 +77,35 @@ Self-contained folded runtime codecs (`r=4096`, `r_layer=1536`, `g=256`, cyclic 
 ```bash
 curl -LO https://github.com/hashgrid-labs/kvbits/releases/download/v0.1.0/kvbits_qwen3-4b_sector1536_r4096_folded.pt
 ```
+
+## Qwen3-4B on Apple Silicon
+
+Run from the repository root in native macOS Python. For a fresh install, download the model and the corresponding folded codec once.
+
+```bash
+python3.12 -m venv cache/mac/venv
+source cache/mac/venv/bin/activate
+python -m pip install -e . torch==2.8.0 transformers==4.57.3 numpy==2.2.6
+base="$HOME/kvbits-downloads"
+hf download Qwen/Qwen3-4B --revision 1cfa9a7208912126459214e8b04321603b3df60c --local-dir "$base/Qwen/Qwen3-4B"
+codec=kvbits_qwen3-4b_sector1536_r4096_folded.pt
+curl -fL "https://github.com/hashgrid-labs/kvbits/releases/download/v0.1.0/$codec" -o "$base/$codec"
+echo "9447fac35b192c04014261d25ac951dbc471a3a5ea7b0066284a441cff0f7465  $base/$codec" | shasum -a 256 -c -
+```
+
+The launcher uses local files, disables MPS fallback to CPU and runs one job per invocation. It releases the model on exit.
+
+```bash
+./scripts/qwen3-mac --prompt "Explain how a KV cache works." --max-new-tokens 96
+./scripts/qwen3-mac --prompt-file my-question.txt
+./scripts/qwen3-mac bench-serial --verify-rows 2 --output cache/mac/serial.json
+```
+
+The benchmark defaults in this launcher are two 512-token windows from this README and 18 output tokens per row. Override them with `--text-file`, `--batch-size`, `--ctx` and `--new-tokens`. The launcher limits the PyTorch MPS allocator to the smaller of 17 decimal GB and Metal's recommended working set. Set `KVBITS_MPS_MEMORY_GB` to change the 17 GB limit. Other processes and CPU memory count separately. MPS memory figures in the report are snapshots at phase boundaries.
+
+The model uses bf16 weights. The first four and latest 128 positions keep exact keys and values. The reported compressed count covers the positions between them. To exercise compressed attention, use a prompt longer than 132 tokens and generate at least two tokens.
+
+Prefill uses tiled causal attention. Decode reads the packed 2,048-byte codes on the GPU and expands each layer's slice into temporary floating-point tensors without reconstructing the full KV history. The model advances all requests together. Attention groups rows into smaller batches as context length grows to bound temporary memory. The CUDA-only fused Triton kernel and its performance results do not apply to this MPS path.
 
 ---
 
@@ -172,6 +201,7 @@ For `meta-llama/Llama-3.1-8B-Instruct`, use `--seq-len 2048 --repeat 512` (and `
 
 ```bash
 python3 tests/test_cache.py           # Folded codec, serial prefill and batched decode parity on CPU
+python3 -m pytest -q tests/test_mps.py  # Metal prefill and packed decode on Apple Silicon
 python3 tests/test_decode_kernel.py   # Triton kernel vs fp32 reference across open + cyclic wrapping layers
 ```
 

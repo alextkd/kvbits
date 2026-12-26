@@ -27,6 +27,44 @@ GPU_LOCK = "/tmp/kvbits-gpu.lock"
 DEV = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+def inference_device(name: str | None) -> torch.device:
+    """Resolve devices for the portable generation and serial benchmark paths."""
+    if name is None:
+        name = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+    if name == "mps" and not torch.backends.mps.is_available():
+        raise RuntimeError("MPS unavailable. Use native macOS Python with an MPS-enabled PyTorch build.")
+    if name == "mps" and "KVBITS_MPS_MEMORY_GB" in os.environ:
+        limit = float(os.environ["KVBITS_MPS_MEMORY_GB"])
+        if not limit > 0:
+            raise ValueError("KVBITS_MPS_MEMORY_GB must be positive")
+        torch.mps.set_per_process_memory_fraction(min(1.0, limit * 1e9 / torch.mps.recommended_max_memory()))
+    if name == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA unavailable. Use --device mps on Apple Silicon or --device cpu for CPU tests.")
+    return torch.device(name)
+
+
+def synchronize(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    elif device.type == "mps":
+        torch.mps.synchronize()
+
+
+def memory_stats(device: torch.device) -> dict[str, float]:
+    if device.type == "cuda":
+        return dict(
+            allocated_GB=torch.cuda.memory_allocated() / 1e9,
+            peak_allocated_GB=torch.cuda.max_memory_allocated() / 1e9,
+            peak_reserved_GB=torch.cuda.max_memory_reserved() / 1e9,
+        )
+    if device.type == "mps":
+        return dict(
+            allocated_GB=torch.mps.current_allocated_memory() / 1e9,
+            driver_allocated_GB=torch.mps.driver_allocated_memory() / 1e9,
+        )
+    return {}
+
+
 _held = [0]
 
 

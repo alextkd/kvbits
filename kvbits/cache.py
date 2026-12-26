@@ -256,15 +256,23 @@ class KVBitsCache(Cache):
         self._prefill_h: torch.Tensor | None = None
         self._prefill_n = 0
         self._prefill_row: int | None = None
+        self._rope_table: torch.Tensor | None = None
         self._cur_pos = 0
         super().__init__(layers=[_KVBitsLayerProxy(self, l) for l in range(L)])
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
         return self._seen
 
+    @property
+    def compressed_tokens(self) -> int:
+        """Positions per row outside the exact sinks and recent window."""
+        return max(0, self._seen - self.sinks - self.window)
+
     def _flush_block(self, t: int) -> None:
         a = self.sinks + t % self.window
-        B, blk = self.batch_size, self.block
+        # A short prompt can reach the ring with its first non-sink position
+        # partway through a block. Only flush up to the next block boundary.
+        B, blk = self.batch_size, self.block - t % self.block
         pos = torch.arange(t, t + blk, device=self.Zp.device).repeat(B)
         h = self.codec.e_bias.unsqueeze(0).expand(B * blk, -1).clone()
         for l in range(self.codec.num_layers):
@@ -324,7 +332,15 @@ class KVBitsCache(Cache):
         p = p0
         if layer_idx == 0:
             self._cur_pos = p
-            if p >= self.sinks + self.window and p % self.block == 0:
+            if p == self.sinks + self.window:
+                # Short prompts use contiguous exact attention until the ring
+                # fills. Align those slots to sinks + (position % window)
+                # and encode the oldest entries before overwriting any.
+                for buf in (self.kx, self.vx):
+                    recent = buf[:, :, :, self.sinks:]
+                    recent.copy_(recent.roll(self.sinks, dims=3))
+                self._flush_block(self.sinks)
+            elif p > self.sinks + self.window and p % self.block == 0:
                 self._flush_block(p - self.window)
         if p < self.sinks + self.window:
             self.kx[layer_idx, :, :, p] = key_states[:, :, 0]
@@ -351,51 +367,70 @@ class KVBitsCache(Cache):
                 return o.to(q.dtype).view(1, 1, self.codec.H_q, self.codec.d)
             o = self.dec(q[:, :, 0], ly, self.Zp, self.sinks, t_hi, self.kx[layer_idx], self.vx[layer_idx])
             return o.to(q.dtype).view(B, 1, self.codec.H_q, self.codec.d)
-        # CPU fallback using folded WK / WV directly (for unit tests without GPU)
-        outs = [self._attend_cpu(layer_idx, bi, q[bi, :, 0], t_hi) for bi in range(B)]
-        return torch.stack(outs, 0).to(q.dtype).view(B, 1, self.codec.H_q, self.codec.d)
+        # Batch portable code-space attention on MPS/CPU, bounding the
+        # temporary unpacked slice to 64 MiB (or one row for long contexts).
+        elements = (t_hi - self.sinks) * self.codec.r_layer
+        rows = max(1, (16 * 1024**2) // elements)
+        outs = []
+        for start in range(0, B, rows):
+            batch = slice(start, min(start + rows, B))
+            outs.append(self._attend_torch(layer_idx, batch, q[batch, :, 0], t_hi))
+        return torch.cat(outs, 0).to(q.dtype).unsqueeze(1)
 
-    def _attend_cpu(self, layer_idx: int, bi: int, q: torch.Tensor, t_hi: int) -> torch.Tensor:
+    def _attend_torch(self, layer_idx: int, batch: slice, q: torch.Tensor, t_hi: int) -> torch.Tensor:
         c = self.codec
         ly = c.layers[layer_idx]
         g = c.H_q // c.H_kv
+        B, n = q.size(0), t_hi - self.sinks
+
+        def project(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+            # One matrix per KV head, shared by every row and query group.
+            x = x.reshape(B, c.H_kv, g, -1).transpose(0, 1).reshape(c.H_kv, B * g, -1)
+            y = torch.bmm(x, weight.float())
+            return y.view(c.H_kv, B, g, -1).transpose(0, 1).reshape(B, c.H_q, -1)
+
         qf = q.float()
-        q_hkv = qf.view(c.H_kv, g, c.d)
-        qh = torch.bmm(q_hkv * ly.sK[:, None, None], ly.WK.float()).view(c.H_q, c.r_layer)
-        # Unpack layer's slice of Zp[bi, sinks:t_hi] in [even | odd] order
+        q_hkv = qf.reshape(B, c.H_kv, g, c.d)
+        qh = project(q_hkv * ly.sK[:, None, None], ly.WK)
+        # Unpack only this layer's cyclic slice in [even | odd] order.
         g2 = c.r_layer // 2 if ly.g2 < 0 else ly.g2
         b2 = c.r_layer // 2 - g2
-        zp_all = self.Zp[bi, self.sinks : t_hi]
+        zp_all = self.Zp[batch, self.sinks : t_hi]
         parts = []
         if g2:
-            parts.append(zp_all[:, :g2])
+            parts.append(zp_all[..., :g2])
         if b2:
-            r2_stride = zp_all.shape[1]
-            if ly.s2 + b2 > r2_stride:
-                first = r2_stride - ly.s2
-                parts.append(zp_all[:, ly.s2 : r2_stride])
-                parts.append(zp_all[:, g2 : g2 + (b2 - first)])
-            else:
-                parts.append(zp_all[:, ly.s2 : ly.s2 + b2])
-        zp = torch.cat(parts, 1)
-        z_ord = torch.cat([(zp & 15).float() * 2 - 15, (zp >> 4).float() * 2 - 15], 1)  # [n, r_layer]
-        pos = torch.arange(self.sinks, t_hi, device=q.device)
-        rope_m = cd.rope_offset(ly.mu, pos, c.theta, c.d, inv_freq=c.inv_freq).transpose(0, 1)  # [n, H_kv, d]
+            first = min(b2, zp_all.shape[-1] - ly.s2)
+            parts.append(zp_all[..., ly.s2 : ly.s2 + first])
+            if first < b2:
+                parts.append(zp_all[..., g2 : g2 + b2 - first])
+        zp = torch.cat(parts, -1)
+        z_ord = torch.cat([(zp & 15).float() * 2 - 15, (zp >> 4).float() * 2 - 15], -1)
         kvh = torch.arange(c.H_q, device=q.device) // g
         scale = 1.4426950408889634 / c.d ** 0.5
-        s_code = qh @ z_ord.T + (q_hkv * ly.cK_f[:, None, :]).sum(-1).view(c.H_q, 1)
-        s_code = s_code + torch.einsum("hd,nhd->hn", qf * scale, rope_m[:, kvh])
-        s_ex = torch.bmm((qf * scale).view(c.H_kv, g, c.d), self.kx[layer_idx, bi].float().transpose(1, 2)).view(c.H_q, -1)
-        s_all = torch.cat([s_code, s_ex], 1)
-        p_all = torch.exp2(s_all - s_all.max(1, keepdim=True).values)
-        p_all = p_all / p_all.sum(1, keepdim=True)
-        n = t_hi - self.sinks
-        p_c, p_e = p_all[:, :n], p_all[:, n:]
-        u_norm = p_c @ z_ord
-        oc = (torch.bmm(u_norm.view(c.H_kv, g, c.r_layer), ly.WV.float()) * ly.sV[:, None, None]).view(c.H_q, c.d)
-        oc = oc + p_c.sum(1, keepdim=True) * ly.cV_f[kvh]
-        oe = torch.bmm(p_e.view(c.H_kv, g, -1), self.vx[layer_idx, bi].float()).view(c.H_q, c.d)
-        return oc + oe
+        s_code = torch.bmm(qh, z_ord.transpose(1, 2)) + (q_hkv * ly.cK_f[:, None, :]).sum(-1).view(B, c.H_q, 1)
+        # Factor q dot RoPE(mu) into per-head coefficients and position tables.
+        # Avoid expanding a rotated mean for every query head at every position.
+        if self._rope_table is None:
+            inv = c.inv_freq
+            if inv is None:
+                inv = 1.0 / (c.theta ** (torch.arange(0, c.d, 2, device=q.device, dtype=torch.float32) / c.d))
+            pos = torch.arange(self.sinks, self.max_len, device=q.device, dtype=torch.float32)
+            angles = pos[:, None] * inv.float()
+            self._rope_table = torch.cat([angles.cos(), angles.sin()], 1)
+        qa, qb = (qf * scale).chunk(2, dim=-1)
+        ma, mb = ly.mu.float()[kvh].chunk(2, dim=-1)
+        coeff = torch.cat([qa * ma + qb * mb, qb * ma - qa * mb], -1)
+        s_code = s_code + coeff @ self._rope_table[:n].T
+        s_ex = (q_hkv * scale) @ self.kx[layer_idx, batch].float().transpose(-1, -2)
+        s_all = torch.cat([s_code, s_ex.view(B, c.H_q, -1)], -1)
+        p_all = torch.exp2(s_all - s_all.max(-1, keepdim=True).values)
+        p_all = p_all / p_all.sum(-1, keepdim=True)
+        p_c, p_e = p_all[..., :n], p_all[..., n:]
+        oc = project(torch.bmm(p_c, z_ord), ly.WV) * ly.sV[kvh, None]
+        oc = oc + p_c.sum(-1, keepdim=True) * ly.cV_f[kvh]
+        oe = p_e.view(B, c.H_kv, g, -1) @ self.vx[layer_idx, batch].float()
+        return oc + oe.view(B, c.H_q, c.d)
 
 
 @torch.no_grad()
@@ -464,6 +499,45 @@ def greedy_decode(
     return torch.cat(tokens, dim=1)
 
 
+_MPS_MAX_SCORES = 64 * 1024**2  # 128 MiB of bf16 scores per tile, plus softmax workspace.
+
+
+def _mps_causal_prefill(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scaling: float, dropout: float,
+) -> torch.Tensor:
+    """Use explicit causal masks for MPS, with bounded score tiles at long lengths."""
+    # On PyTorch 2.8 MPS, half-precision is_causal=True can leak future tokens.
+    # Explicit masks fix that, but SDPA can still allocate quadratic workspace
+    # even with a short query tile. Group the query heads and tile both products.
+    batch, heads, length, dim = query.shape
+    kv_heads = key.shape[1]
+    positions = torch.arange(length, device=query.device)
+    block = max(1, _MPS_MAX_SCORES // (batch * heads * length))
+    if length > block:
+        # Release pending encoder/MLP temporaries before the first score tile.
+        torch.mps.synchronize()
+    out = torch.empty_like(query)
+    for tile, start in enumerate(range(0, length, block)):
+        end = min(start + block, length)
+        rows = end - start
+        # Reuse graph shapes for nearby tiles. The explicit mask still
+        # excludes every position after each individual query.
+        prefix = min(length, ((end + 1023) // 1024) * 1024)
+        q = query[:, :, start:end].reshape(batch, kv_heads, -1, dim)
+        scores = (q @ key[:, :, :prefix].transpose(-1, -2)).view(batch, heads, rows, prefix)
+        scores = (scores * scaling).masked_fill(positions[:prefix] > positions[start:end, None], -torch.inf)
+        probs = scores.softmax(dim=-1, dtype=torch.float32).to(query.dtype)
+        if dropout:
+            probs = F.dropout(probs, p=dropout)
+        values = probs.view(batch, kv_heads, -1, prefix) @ value[:, :, :prefix]
+        out[:, :, start:end] = values.view(batch, heads, rows, dim)
+        del scores, probs
+        if tile % 2 == 1:
+            # Limit temporary buffers retained by queued Metal operations.
+            torch.mps.synchronize()
+    return out
+
+
 def kvbits_attention_forward(
     module: torch.nn.Module,
     query: torch.Tensor,
@@ -477,6 +551,9 @@ def kvbits_attention_forward(
     if isinstance(key, _Sentinel):
         return key.cache.attend(key.layer_idx, query), None
     is_causal = query.shape[2] > 1 and attention_mask is None
+    if query.device.type == "mps" and is_causal:
+        o = _mps_causal_prefill(query, key, value, scaling, dropout)
+        return o.transpose(1, 2).contiguous(), None
     o = F.scaled_dot_product_attention(
         query, key, value, attn_mask=attention_mask, dropout_p=dropout,
         is_causal=is_causal, scale=scaling, enable_gqa=(query.shape[1] != key.shape[1]),
